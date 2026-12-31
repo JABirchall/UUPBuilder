@@ -13,8 +13,8 @@ import (
 )
 
 type PublicationInputs struct {
-	ISOPath  string
-	Prepared output.PreparedISO
+	ISO      io.ReadCloser
+	Verified output.VerifiedArtifact
 }
 type PublicationInputProvider interface {
 	PublicationInputs(context.Context, Stage) (PublicationInputs, error)
@@ -31,8 +31,11 @@ func PublicationHandler(provider PublicationInputProvider) Handler {
 		if err != nil {
 			return Result{}, err
 		}
-		verified, err := output.Verify(ctx, stage.Plan, input.ISOPath, input.Prepared)
-		if err != nil {
+		if input.ISO == nil {
+			return Result{}, output.ErrVerification
+		}
+		defer input.ISO.Close()
+		if _, err := input.Verified.Identity(stage.Plan); err != nil {
 			return Result{}, err
 		}
 		s := stage.Plan.EffectiveSettings().Output
@@ -40,7 +43,7 @@ func PublicationHandler(provider PublicationInputProvider) Handler {
 		if name == "auto" {
 			name = "Windows-" + string(stage.Plan.Manifest().Source.Architecture) + ".iso"
 		}
-		published, err := output.PublishVerified(ctx, verified, s.Directory, name)
+		published, err := output.PublishVerifiedFrom(ctx, input.Verified, input.ISO, s.Directory, name)
 		if err != nil {
 			return Result{}, err
 		}

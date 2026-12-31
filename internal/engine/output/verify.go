@@ -103,6 +103,14 @@ func Verify(ctx context.Context, plan planner.ReadyPlan, path string, prepared P
 	return VerifiedArtifact{&verifiedState{path: path, planDigest: plan.Digest(), source: plan.Manifest().Source, size: s.Size(), sha256: contents.Inspection.SHA256, settings: redacted, tools: append([]ToolIdentity(nil), prepared.Tools...)}}, ctx.Err()
 }
 
+// Identity returns the actual verified bytes for this plan, not a publication claim.
+func (v VerifiedArtifact) Identity(plan planner.ReadyPlan) (File, error) {
+	if v.state == nil || v.state.planDigest != plan.Digest() || v.state.source != plan.Manifest().Source {
+		return File{}, ErrVerification
+	}
+	return File{Path: v.state.path, Size: v.state.size, SHA256: v.state.sha256}, nil
+}
+
 func verifyBootHeader(r io.ReaderAt, size int64, images int) error {
 	var h [208]byte
 	if _, err := r.ReadAt(h[:], 0); err != nil {
@@ -124,6 +132,21 @@ func PublishVerified(ctx context.Context, v VerifiedArtifact, directory, filenam
 	if err != nil {
 		return PublishedArtifact{}, err
 	}
+	return publishedArtifact(ctx, a)
+}
+
+// PublishVerifiedFrom streams bytes bound to a prior verification, e.g. from a
+// pinned checkpoint. Only a destination that reads back with the verified size
+// and SHA256 can produce a publication capability.
+func PublishVerifiedFrom(ctx context.Context, v VerifiedArtifact, src io.Reader, directory, filename string) (PublishedArtifact, error) {
+	a, err := publish(ctx, v, src, directory, filename)
+	if err != nil {
+		return PublishedArtifact{}, err
+	}
+	return publishedArtifact(ctx, a)
+}
+
+func publishedArtifact(ctx context.Context, a model.Artifact) (PublishedArtifact, error) {
 	checksum, err := fileIdentity(ctx, a.VerificationPath)
 	if err != nil {
 		return PublishedArtifact{}, err

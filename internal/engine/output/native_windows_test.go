@@ -141,7 +141,21 @@ func TestNativeSyntheticOutputJourney(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	iso := filepath.Join(root, "synthetic-component.iso")
+	const jobID = "synthetic-output"
+	store, err := jobstore.Create(plan.EffectiveSettings().Storage.Workspace, jobID, outputNoMounts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	intent := jobstore.MutationIntent{JobID: jobID, PlanDigest: plan.Digest(), ConfigDigest: plan.Digest(), StageID: "master-iso", OwnedPaths: []string{"image.iso"}}
+	tx, err := store.Begin(ctx, intent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	iso, err := tx.ScratchPath("image.iso")
+	if err != nil {
+		t.Fatal(err)
+	}
 	prepared, err := Master(ctx, MasterRequest{Plan: plan, Export: exported, MediaDirectory: tree, ISOPath: iso, Label: "U10_SYNTHETIC", BootWIM: boot, BootImages: []service.ImageIdentity{{Index: 1, Edition: "WindowsPE", Architecture: "amd64", Language: "en-GB"}}}, &n)
 	if err != nil {
 		t.Fatal(err)
@@ -171,7 +185,36 @@ func TestNativeSyntheticOutputJourney(t *testing.T) {
 	if err != nil || string(got) != string(wantAnswer) {
 		t.Fatalf("ISO answer file: %q, %v", got, err)
 	}
-	published, err := PublishVerified(ctx, verified, t.TempDir(), "synthetic-component.iso")
+	identity, err := verified.Identity(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	image := jobstore.OutputIdentity{Path: "image.iso", Size: identity.Size, SHA256: identity.SHA256, Role: "local-iso"}
+	if err := tx.Commit(ctx, []jobstore.OutputIdentity{image}); err != nil {
+		t.Fatal(err)
+	}
+	live, err := store.InspectRecovery(ctx, jobID)
+	if err != nil || len(live.Checkpoints) != 1 || !live.Checkpoints[0].Valid {
+		t.Fatalf("master checkpoint not valid: %+v, %v", live, err)
+	}
+	cp := live.Checkpoints[0].Checkpoint
+	predecessor := jobstore.PredecessorIdentity{StageID: cp.Intent.StageID, Digest: cp.Digest}
+	intent.StageID, intent.OwnedPaths, intent.Predecessors = "publish-iso", []string{"result.json"}, []jobstore.PredecessorIdentity{predecessor}
+	tx, err = store.Begin(ctx, intent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	committed := cp.Outputs[0]
+	allowance, err := tx.PredecessorReadAllowance(ctx, predecessor, committed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc, err := tx.OpenPredecessor(ctx, predecessor, committed, allowance)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rc.Close()
+	published, err := PublishVerifiedFrom(ctx, verified, io.NewSectionReader(rc, 0, committed.Size), t.TempDir(), "synthetic-component.iso")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -180,6 +223,12 @@ func TestNativeSyntheticOutputJourney(t *testing.T) {
 		t.Fatalf("destination verification: %+v %v", artifact, err)
 	}
 	t.Logf("synthetic output round trip passed: size=%d SHA256=%s; retained private local %s", artifact.Size, artifact.SHA256, iso)
+}
+
+type outputNoMounts struct{}
+
+func (outputNoMounts) Inspect(context.Context, string) (jobstore.MountSnapshot, error) {
+	return jobstore.MountSnapshot{Complete: true}, nil
 }
 
 func TestNativeInternalRepresentations(t *testing.T) {

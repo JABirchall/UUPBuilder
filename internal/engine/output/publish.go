@@ -36,37 +36,38 @@ func digest(ctx context.Context, f *os.File) (int64, string, error) {
 
 // Publish reserves all three destination names exclusively. On failure only
 // files created by this call are removed; the verified local ISO is retained.
-func Publish(ctx context.Context, verified VerifiedArtifact, directory, filename string) (artifact model.Artifact, resultErr error) {
+func Publish(ctx context.Context, verified VerifiedArtifact, directory, filename string) (model.Artifact, error) {
 	if ctx == nil || verified.state == nil {
-		return artifact, ErrVerification
+		return model.Artifact{}, ErrVerification
 	}
 	v := verified.state
-	if filepath.Base(filename) != filename || strings.ContainsAny(filename, "/\\:\x00") || !strings.EqualFold(filepath.Ext(filename), ".iso") || len(filename) <= 4 {
+	if err := ctx.Err(); err != nil {
+		return model.Artifact{}, err
+	}
+	src, err := os.Open(v.path)
+	if err != nil {
+		return model.Artifact{}, err
+	}
+	defer src.Close()
+	info, err := src.Stat()
+	if err != nil {
+		return model.Artifact{}, err
+	}
+	if !info.Mode().IsRegular() || info.Size() != v.size {
+		return model.Artifact{}, ErrVerification
+	}
+	return publish(ctx, verified, src, directory, filename)
+}
+
+func publish(ctx context.Context, verified VerifiedArtifact, src io.Reader, directory, filename string) (artifact model.Artifact, resultErr error) {
+	if ctx == nil || verified.state == nil || src == nil || filepath.Base(filename) != filename || strings.ContainsAny(filename, "/\\:\x00") || !strings.EqualFold(filepath.Ext(filename), ".iso") || len(filename) <= 4 {
 		return artifact, ErrVerification
 	}
 	if err := ctx.Err(); err != nil {
 		return artifact, err
 	}
-	src, err := os.Open(v.path)
-	if err != nil {
-		return artifact, err
-	}
-	defer src.Close()
-	info, err := src.Stat()
-	if err != nil {
-		return artifact, err
-	}
-	if !info.Mode().IsRegular() {
-		return artifact, ErrVerification
-	}
-	n, h, err := digest(ctx, src)
-	if err != nil {
-		return artifact, err
-	}
-	if n != v.size || h != v.sha256 {
-		return artifact, ErrVerification
-	}
-	directory, err = filepath.Abs(directory)
+	v := verified.state
+	directory, err := filepath.Abs(directory)
 	if err != nil {
 		return artifact, err
 	}
@@ -118,16 +119,17 @@ func Publish(ctx context.Context, verified VerifiedArtifact, directory, filename
 	if len(files) != 3 {
 		return artifact, errors.New("output filename collision limit reached")
 	}
-	if _, err = src.Seek(0, io.SeekStart); err != nil {
+	// Read at most one byte past the verified size to reject an oversized
+	// stream without letting an unexpected source fill the destination disk.
+	if n, err := io.Copy(files[0], io.LimitReader(contextReader{ctx, src}, v.size+1)); err != nil {
 		return artifact, err
-	}
-	if _, err = io.Copy(files[0], contextReader{ctx, src}); err != nil {
-		return artifact, err
+	} else if n != v.size {
+		return artifact, ErrVerification
 	}
 	if err = files[0].Sync(); err != nil {
 		return artifact, err
 	}
-	n, h, err = digest(ctx, files[0])
+	n, h, err := digest(ctx, files[0])
 	if err != nil {
 		return artifact, err
 	}

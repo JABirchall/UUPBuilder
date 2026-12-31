@@ -1,9 +1,12 @@
 package output
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -108,3 +111,87 @@ func TestPublishSidecarCollisionAndWriteFailureRetainSource(t *testing.T) {
 		t.Fatal("cancelled copy accepted")
 	}
 }
+
+func TestPublishVerifiedFromUsesOnlyTheVerifiedStream(t *testing.T) {
+	ctx := context.Background()
+	v := publicationFixture(t)
+	data, err := os.ReadFile(v.state.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(v.state.path); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	p, err := PublishVerifiedFrom(ctx, v, bytes.NewReader(data), dir, "Windows.iso")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := p.Artifact(ctx, v.state.planDigest, v.state.source)
+	if err != nil || a.Path != filepath.Join(dir, "Windows.iso") || a.SHA256 != v.state.sha256 || a.Size != v.state.size {
+		t.Fatalf("wrong publication: %+v, %v", a, err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 3 {
+		t.Fatalf("want one ISO and two sidecars, got %v, %v", entries, err)
+	}
+}
+
+func TestPublishVerifiedFromRemovesPartialOutputOnByteMismatch(t *testing.T) {
+	v := publicationFixture(t)
+	data, err := os.ReadFile(v.state.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrong := bytes.Clone(data)
+	wrong[0] ^= 1
+	for name, input := range map[string][]byte{"different bytes": wrong, "short": data[1:], "long": append(bytes.Clone(data), 0)} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			if _, err := PublishVerifiedFrom(context.Background(), v, bytes.NewReader(input), dir, "Windows.iso"); !errors.Is(err, ErrVerification) {
+				t.Fatalf("want verification failure, got %v", err)
+			}
+			entries, err := os.ReadDir(dir)
+			if err != nil || len(entries) != 0 {
+				t.Fatalf("failed publication left output: %v, %v", entries, err)
+			}
+		})
+	}
+}
+
+func TestPublishVerifiedFromCleansUpOnCancellationDuringCopy(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	v := publicationFixture(t)
+	data, err := os.ReadFile(v.state.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	const name = "Windows.iso"
+	var partialSize int64
+	src := io.MultiReader(bytes.NewReader(data[:1]), readFunc(func([]byte) (int, error) {
+		st, err := os.Stat(filepath.Join(dir, name))
+		if err != nil {
+			return 0, err
+		}
+		partialSize = st.Size()
+		cancel()
+		return 0, ctx.Err()
+	}))
+	if _, err := PublishVerifiedFrom(ctx, v, src, dir, name); !errors.Is(err, context.Canceled) || partialSize != 1 {
+		t.Fatalf("want cancellation after a partial write, got size %d, %v", partialSize, err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("cancelled publication left output: %v, %v", entries, err)
+	}
+	got, err := os.ReadFile(v.state.path)
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("verified local ISO changed on cancellation: %v", err)
+	}
+}
+
+type readFunc func([]byte) (int, error)
+
+func (r readFunc) Read(p []byte) (int, error) { return r(p) }

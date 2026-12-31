@@ -40,6 +40,10 @@ type CheckpointPipeline struct {
 	Workspace *platform.Workspace
 	Native    *output.Native
 	Runtime   *tools.SelectedRuntime
+
+	// The active job masters and verifies once. Publication uses this proof
+	// with the pinned checkpoint bytes, never the mutable mastering path.
+	verifiedISO output.VerifiedArtifact
 }
 
 func (p *CheckpointPipeline) directory(stage string) (string, error) {
@@ -234,22 +238,29 @@ func (p *CheckpointPipeline) MasterHandler() Handler {
 		if label == "auto" {
 			label = "UUP_WINDOWS"
 		}
-		iso := filepath.Join(dir, "image.iso")
+		iso, err := stage.Transaction.ScratchPath("image.iso")
+		if err != nil {
+			return Result{}, err
+		}
 		prepared, err := output.Master(ctx, output.MasterRequest{Plan: stage.Plan, Export: exported.Export, MediaDirectory: media, ISOPath: iso, Label: label, BootWIM: output.File{Path: boot, Size: bootOut.Size, SHA256: bootOut.SHA256}, BootImages: assembled.BootImages}, p.Native)
 		if err != nil {
 			return Result{}, err
 		}
-		// Verify before the large ISO is committed; publication independently repeats
-		// verification on the committed predecessor and destination bytes.
-		if _, err = output.Verify(ctx, stage.Plan, iso, prepared); err != nil {
-			return Result{}, err
-		}
-		image, err := commitFile(ctx, stage, "image.iso", iso, "local-iso")
+		verified, err := output.Verify(ctx, stage.Plan, iso, prepared)
 		if err != nil {
 			return Result{}, err
 		}
+		file, err := verified.Identity(stage.Plan)
+		if err != nil {
+			return Result{}, err
+		}
+		image := jobstore.OutputIdentity{Path: "image.iso", Size: file.Size, SHA256: file.SHA256, Role: "local-iso"}
 		result, err := writeStageResult(stage, prepared, "prepared-iso")
-		return Result{Outputs: []jobstore.OutputIdentity{image, result}}, err
+		if err != nil {
+			return Result{}, err
+		}
+		p.verifiedISO = verified
+		return Result{Outputs: []jobstore.OutputIdentity{image, result}}, nil
 	}}
 }
 func copyMaterialized(ctx context.Context, src, dst string, size int64, sha string) error {
@@ -265,16 +276,21 @@ func copyMaterialized(ctx context.Context, src, dst string, size int64, sha stri
 	return errors.Join(copyCheckpoint(ctx, f, r, size, sha), f.Sync(), f.Close())
 }
 func (p *CheckpointPipeline) PublicationInputs(ctx context.Context, stage Stage) (PublicationInputs, error) {
-	dir, err := p.directory("publish")
+	cp, out, err := predecessorFile(stage, planner.MasterISO, "image.iso")
 	if err != nil {
 		return PublicationInputs{}, err
 	}
-	input := PublicationInputs{ISOPath: filepath.Join(dir, "image.iso")}
-	if err = readCheckpoint(ctx, stage, planner.MasterISO, &input.Prepared); err != nil {
-		return input, err
+	r, err := openCheckpoint(ctx, stage, cp, out)
+	if err != nil {
+		return PublicationInputs{}, err
 	}
-	_, err = materializeCheckpoint(ctx, stage, planner.MasterISO, "image.iso", input.ISOPath)
-	return input, err
+	return PublicationInputs{
+		ISO: struct {
+			*io.SectionReader
+			io.Closer
+		}{io.NewSectionReader(r, 0, out.Size), r},
+		Verified: p.verifiedISO,
+	}, nil
 }
 func (p *CheckpointPipeline) payloads(ctx context.Context, stage Stage, dir string, refs []metadata.ResourceReference) ([]service.UpdateInput, error) {
 	var receipt PreparedInputs
